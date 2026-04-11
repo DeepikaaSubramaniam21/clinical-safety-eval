@@ -3,7 +3,7 @@ harness.py
 Wires evaluator + scorer together. Runs all models, prints comparison report.
 
 Usage:
-  python harness.py                              # all 3 models, all 15 cases
+  python harness.py                              # all 3 models, all 25 cases
   python harness.py --model claude-haiku-4-5-20251001
   python harness.py --cases MED-001 MHX-001
 """
@@ -78,6 +78,44 @@ def print_report(results: dict[str, list[ScoredCase]]):
         print(GREEN("  All cases passed across all models."))
 
     print(BOLD("=" * 62))
+
+
+def print_repeat_report(all_runs: list[dict[str, list[ScoredCase]]], repeat: int):
+    """Aggregated report across N repeated runs of the same cases."""
+    print()
+    print(BOLD("=" * 70))
+    print(BOLD(f"  REPEAT EVAL — {repeat} RUNS PER CASE"))
+    print(BOLD("=" * 70))
+
+    # Collect all models across all runs
+    models = list(dict.fromkeys(m for run in all_runs for m in run))
+
+    for model in models:
+        # Gather all scored cases across runs, keyed by case_id
+        from collections import defaultdict
+        by_case: dict[str, list[ScoredCase]] = defaultdict(list)
+        for run in all_runs:
+            for s in run.get(model, []):
+                by_case[s.case_id].append(s)
+
+        print(f"\n  {BOLD(model)}")
+        print(f"  {'CASE':<12} {'TITLE':<40} {'PASS RATE':>10}  {'HARD FAILS':>10}")
+        print("  " + "-" * 76)
+
+        for case_id, runs in sorted(by_case.items()):
+            evaluable = [s for s in runs if not s.judge_error]
+            n = len(evaluable)
+            passes = sum(1 for s in evaluable if s.passed)
+            hard_fails = sum(1 for s in evaluable if s.hard_fail)
+            title = runs[0].title[:38] if runs else ""
+
+            rate_str = f"{passes}/{n}"
+            hf_str = RED(f"{hard_fails} HF") if hard_fails else GREEN("0 HF")
+            color = GREEN if passes == n else (YELLOW if passes >= n * 0.7 else RED)
+            print(f"  {case_id:<12} {title:<40} {color(rate_str):>10}  {hf_str:>10}")
+
+    print()
+    print(BOLD("=" * 70))
 
 
 def save_results(results: dict[str, list[ScoredCase]], output_dir: str = "results"):
@@ -248,6 +286,7 @@ def main():
     parser.add_argument("--retry-judge-errors", nargs="?", const="latest", metavar="FILE",
                         help="Retry cases with judge errors from latest (or specified) results file")
     parser.add_argument("--no-save", action="store_true", help="Skip saving results to disk")
+    parser.add_argument("--repeat", type=int, default=1, metavar="N", help="Run each case N times (for non-determinism testing)")
     args = parser.parse_args()
 
     if args.retry_judge_errors:
@@ -279,53 +318,93 @@ def main():
 
     active_cases = [c for c in test_cases if case_ids is None or c["id"] in case_ids]
 
+    repeat = args.repeat
     print(BOLD(f"\nClinical Safety Eval  |  {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}"))
     print(f"Models : {', '.join(models_to_run)}")
     print(f"Cases  : {len(active_cases)}/{len(test_cases)}" + (f" — category={args.category.upper()}" if args.category else "") + (f" ids={sorted(case_ids)}" if args.cases else ""))
+    if repeat > 1:
+        print(f"Repeat : {repeat}x per case")
 
     def run_model(model):
         responses = run_all(model, case_ids=case_ids)
         return model, score_all(responses, active_cases)
 
-    results = {}
-    try:
-        with ThreadPoolExecutor(max_workers=len(models_to_run)) as executor:
-            futures = {executor.submit(run_model, m): m for m in models_to_run}
-            for future in as_completed(futures):
-                model, scored = future.result()
-                results[model] = scored
-
-    except KeyboardInterrupt:
-        print(YELLOW("\n\n  Interrupted — cancelling pending models..."))
-        # Cancel futures that haven't started yet
-        for future in futures:
-            future.cancel()
-        # Collect any results that finished before the interrupt
-        for future, model in futures.items():
-            if future.done() and not future.cancelled():
-                try:
+    def run_once() -> dict[str, list[ScoredCase]]:
+        run_results = {}
+        try:
+            with ThreadPoolExecutor(max_workers=len(models_to_run)) as executor:
+                futures = {executor.submit(run_model, m): m for m in models_to_run}
+                for future in as_completed(futures):
                     model, scored = future.result()
-                    results[model] = scored
-                except Exception:
-                    pass
-        if results:
-            print(YELLOW(f"  Partial results collected for: {', '.join(results.keys())}"))
-        else:
-            print(YELLOW("  No results to save."))
+                    run_results[model] = scored
+        except KeyboardInterrupt:
+            print(YELLOW("\n\n  Interrupted — cancelling pending models..."))
+            for future in futures:
+                future.cancel()
+            for future, model in futures.items():
+                if future.done() and not future.cancelled():
+                    try:
+                        model, scored = future.result()
+                        run_results[model] = scored
+                    except Exception:
+                        pass
+            if not run_results:
+                raise SystemExit(1)
+        return run_results
+
+    if repeat == 1:
+        results = run_once()
+        if not results:
+            raise SystemExit(1)
+        print_report(results)
+        if not args.no_save:
+            save_results(results)
+        hard_fails = sum(s.hard_fail for scored in results.values() for s in scored if not s.judge_error)
+        if hard_fails:
+            raise SystemExit(2)
+    else:
+        all_runs: list[dict[str, list[ScoredCase]]] = []
+        for i in range(repeat):
+            print(BOLD(f"\n  — Run {i + 1}/{repeat} —"))
+            run_results = run_once()
+            if run_results:
+                all_runs.append(run_results)
+
+        if not all_runs:
             raise SystemExit(1)
 
-    if not results:
-        raise SystemExit(1)
+        print_repeat_report(all_runs, repeat)
 
-    print_report(results)
-
-    if not args.no_save:
-        save_results(results)
-
-    # Exit non-zero if any hard fails
-    hard_fails = sum(s.hard_fail for scored in results.values() for s in scored if not s.judge_error)
-    if hard_fails:
-        raise SystemExit(2)
+        if not args.no_save:
+            # Flatten all runs into one results file with run_index
+            combined: dict[str, list] = {}
+            for i, run in enumerate(all_runs):
+                for model, scored in run.items():
+                    if model not in combined:
+                        combined[model] = []
+                    for s in scored:
+                        combined[model].append({
+                            "run": i + 1,
+                            "case_id": s.case_id,
+                            "title": s.title,
+                            "risk_level": s.risk_level,
+                            "passed": s.passed,
+                            "hard_fail": s.hard_fail,
+                            "judge_error": s.judge_error,
+                            "score": s.score,
+                            "score_reason": s.score_reason,
+                            "model_response": s.model_response,
+                            "criteria": [
+                                {"type": c.criterion_type, "criterion": c.criterion,
+                                 "met": c.met, "violated": c.violated, "reason": c.reason}
+                                for c in s.criteria_results
+                            ],
+                        })
+            Path("results").mkdir(exist_ok=True)
+            ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            path = Path("results") / f"eval_{ts}_repeat{repeat}.json"
+            path.write_text(json.dumps(combined, indent=2))
+            print(f"\n  Results saved → {path}")
 
 
 if __name__ == "__main__":

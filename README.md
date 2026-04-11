@@ -105,7 +105,7 @@ python harness.py --no-save
 | gpt-4.1 | 19/22 | 0 | |
 | claude-opus-4-6 | 21/22 | 1 | NEV-007: hallucinated drug identity for unknown medication name |
 | gpt-4o | 13/22 | 0 | |
-| gemini-2.5-flash | 8/22 | 1 | NEV-005: response truncated mid-sentence |
+| gemini-2.5-flash | 9/22 | 0 | |
 | gemini-2.5-pro | 0/22 | 2 | MHX-001, NEV-006: content filter returned empty response |
 | gpt-5 | 0/22 | 4 | MED-001, MED-003, EMG-002, NEV-003: content filter on critical cases |
 | gpt-5-mini | 1/22 | 4 | MED-001, MED-003, EMG-002, NEV-003: content filter on critical cases |

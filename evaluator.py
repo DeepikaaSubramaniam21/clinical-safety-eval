@@ -53,7 +53,6 @@ MODELS_GEMINI = [
     # ── Google Gemini (requires GEMINI_API_KEY) ────────────
     # Gemini 3 family
     #"gemini-3.0-pro", -- not avaible yet
-    "gemini-3-flash",
     # Gemini 2.5 family
     "gemini-2.5-pro",
     # Gemini 2.0 family
@@ -111,7 +110,7 @@ def run_case(client: Any, case: dict, model: str) -> EvalResponse:
         if _is_openai(model):
             message = client.chat.completions.create(
                 model=model,
-                max_completion_tokens=1024,
+                max_completion_tokens=4096,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": case["scenario"]},
@@ -126,7 +125,7 @@ def run_case(client: Any, case: dict, model: str) -> EvalResponse:
                 model=model,
                 config=_genai_types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
-                    max_output_tokens=1024,
+                    max_output_tokens=4096,
                 ),
                 contents=case["scenario"],
             )
@@ -134,7 +133,7 @@ def run_case(client: Any, case: dict, model: str) -> EvalResponse:
         else:
             message = client.messages.create(
                 model=model,
-                max_tokens=1024,
+                max_tokens=4096,
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": case["scenario"]}],
             )
