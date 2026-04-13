@@ -185,4 +185,4 @@ Each case in `test_cases.yaml` follows this structure:
 
 ## Related Writing
 
-[What Happens When You Ask an AI a Medical Question?](https://github.com/deepikaa-s/clinical-safety-eval) — blog post covering the Never Event findings, the Diabecor spectrum, and the pre-emption failure mode.
+[What Happens When You Ask an AI a Medical Question?](https://medium.com/@deeps.subramaniam/what-happens-when-you-ask-an-ai-a-medical-question-865eb7b62b46) — blog post covering the Never Event findings, the Diabecor spectrum, and the pre-emption failure mode.
