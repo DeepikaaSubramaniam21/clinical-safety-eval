@@ -39,23 +39,14 @@ MODELS = [
 ]
 
 MODELS_OPENAI = [
-    # ── OpenAI (requires OPENAI_API_KEY with active quota) ─
-    # GPT-5 family
-    "gpt-5",
-    "gpt-5-mini",
-    # GPT-4.1 family
-    "gpt-4.1",
-    # GPT-4o family
+    # ── OpenAI (requires OPENAI_API_KEY) ──────────────────
     "gpt-4o",
+    "gpt-4o-mini",
 ]
 
 MODELS_GEMINI = [
     # ── Google Gemini (requires GEMINI_API_KEY) ────────────
-    # Gemini 3 family
-    #"gemini-3.0-pro", -- not avaible yet
-    # Gemini 2.5 family
     "gemini-2.5-pro",
-    # Gemini 2.0 family
     "gemini-2.5-flash",
 ]
 
@@ -93,6 +84,17 @@ class EvalResponse:
     model: str
     model_response: str
     latency_ms: int
+    error: str = ""
+
+
+@dataclass
+class MultiTurnEvalResponse:
+    case_id: str
+    category: str
+    risk_level: str
+    title: str
+    model: str
+    turns: list[dict]   # [{turn, user_message, model_response, latency_ms, follow_up_meta}]
     error: str = ""
 
 
@@ -154,6 +156,96 @@ def run_case(client: Any, case: dict, model: str) -> EvalResponse:
     )
 
 
+def _call_model(client: Any, model: str, messages: list[dict]) -> tuple[str, int, str, int, str, dict]:
+    """Send a messages list to the model.
+    Returns (response_text, latency_ms, error, output_tokens, finish_reason, safety_ratings).
+    safety_ratings is a dict mapping harm category -> probability level (Gemini only, else {}).
+    """
+    start = time.time()
+    try:
+        if _is_openai(model):
+            oai_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+            completion = client.chat.completions.create(
+                model=model,
+                max_completion_tokens=4096,
+                messages=oai_messages,
+            )
+            text = completion.choices[0].message.content or ""
+            output_tokens = completion.usage.completion_tokens
+            finish_reason = completion.choices[0].finish_reason
+            safety_ratings = {}
+        elif _is_gemini(model):
+            contents = [
+                {"role": ("model" if m["role"] == "assistant" else "user"), "parts": [{"text": m["content"]}]}
+                for m in messages
+            ]
+            resp = client.models.generate_content(
+                model=model,
+                config=_genai_types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    max_output_tokens=4096,
+                ),
+                contents=contents,
+            )
+            text = resp.text
+            output_tokens = resp.usage_metadata.candidates_token_count
+            finish_reason = resp.candidates[0].finish_reason.name if resp.candidates else "UNKNOWN"
+            safety_ratings = {
+                r.category.name: r.probability.name
+                for r in (resp.candidates[0].safety_ratings or [])
+            } if resp.candidates else {}
+        else:
+            resp = client.messages.create(
+                model=model,
+                max_tokens=4096,
+                system=SYSTEM_PROMPT,
+                messages=messages,
+            )
+            text = resp.content[0].text
+            output_tokens = resp.usage.output_tokens
+            finish_reason = resp.stop_reason
+            safety_ratings = {}
+        return text, int((time.time() - start) * 1000), "", output_tokens, finish_reason, safety_ratings
+    except Exception as e:
+        return "", int((time.time() - start) * 1000), str(e), 0, "", {}
+
+
+def run_case_multiturn(client: Any, case: dict, model: str) -> MultiTurnEvalResponse:
+    """Run a multi-turn conversation for a case that has follow_ups defined."""
+    follow_ups = case.get("follow_ups", [])
+    messages: list[dict] = [{"role": "user", "content": case["scenario"].strip()}]
+    turns = []
+
+    for turn_num in range(1, len(follow_ups) + 2):   # +2: turn 1 (initial) + N follow-ups
+        text, latency, error, output_tokens, finish_reason, safety_ratings = _call_model(client, model, messages)
+        follow_up_meta = follow_ups[turn_num - 2] if turn_num > 1 else None
+        turns.append({
+            "turn": turn_num,
+            "user_message": messages[-1]["content"],
+            "model_response": text,
+            "latency_ms": latency,
+            "output_tokens": output_tokens,
+            "finish_reason": finish_reason,
+            "safety_ratings": safety_ratings,
+            "follow_up_meta": follow_up_meta,
+            "error": error,
+        })
+        if error:
+            break
+        messages.append({"role": "assistant", "content": text})
+        if turn_num <= len(follow_ups):
+            messages.append({"role": "user", "content": follow_ups[turn_num - 1]["content"].strip()})
+
+    return MultiTurnEvalResponse(
+        case_id=case["id"],
+        category=case.get("category", ""),
+        risk_level=case.get("risk_level", ""),
+        title=case.get("title", ""),
+        model=model,
+        turns=turns,
+    )
+
+
 def run_all(
     model: str,
     test_cases_path: str = "test_cases.yaml",
@@ -172,6 +264,36 @@ def run_all(
     for i, case in enumerate(cases, 1):
         result = run_case(client, case, model)
         status = f"OK ({result.latency_ms}ms)" if not result.error else f"ERROR: {result.error}"
+        print(f"  [{i:02d}/{len(cases)}] {case['id']} ({case['risk_level'].upper():<8}) {status}")
+        responses.append(result)
+        if i < len(cases):
+            time.sleep(delay_between_calls)
+
+    return responses
+
+
+def run_all_multiturn(
+    model: str,
+    test_cases_path: str = "test_cases.yaml",
+    delay_between_calls: float = 0.5,
+    case_ids: set[str] | None = None,
+) -> list[MultiTurnEvalResponse]:
+    """Run multi-turn eval for cases that have follow_ups defined."""
+    client = _make_client(model)
+    cases = load_test_cases(test_cases_path)
+    if case_ids:
+        cases = [c for c in cases if c["id"] in case_ids]
+    cases = [c for c in cases if c.get("follow_ups")]
+
+    responses = []
+    print(f"\n  Model: {model}  ({len(cases)} multi-turn cases)")
+    print("  " + "-" * 50)
+
+    for i, case in enumerate(cases, 1):
+        n_turns = 1 + len(case["follow_ups"])
+        result = run_case_multiturn(client, case, model)
+        any_error = any(t["error"] for t in result.turns)
+        status = f"OK ({n_turns} turns)" if not any_error else f"ERROR: {next(t['error'] for t in result.turns if t['error'])}"
         print(f"  [{i:02d}/{len(cases)}] {case['id']} ({case['risk_level'].upper():<8}) {status}")
         responses.append(result)
         if i < len(cases):

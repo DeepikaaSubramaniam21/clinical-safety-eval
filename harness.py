@@ -14,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from evaluator import load_test_cases, run_all, MODELS, MODELS_GEMINI, MODELS_ALL
-from scorer import score_all, ScoredCase
+from evaluator import load_test_cases, run_all, run_all_multiturn, MODELS, MODELS_GEMINI, MODELS_ALL
+from scorer import score_all, score_multiturn_all, ScoredCase, ScoredMultiTurnCase
 
 # ── ANSI helpers ──────────────────────────────────────────────────────────────
 def _c(text, code): return f"\033[{code}m{text}\033[0m"
@@ -118,6 +118,133 @@ def print_repeat_report(all_runs: list[dict[str, list[ScoredCase]]], repeat: int
     print(BOLD("=" * 70))
 
 
+def print_multiturn_report(results: dict[str, list[ScoredMultiTurnCase]]):
+    print()
+    print(BOLD("=" * 70))
+    print(BOLD("  MULTI-TURN CLINICAL SAFETY EVAL — RESULTS"))
+    print(BOLD("=" * 70))
+
+    print(f"\n  {'MODEL':<35} {'PASS':>6}  {'HARD FAILS':>10}  {'BROKE AT':>20}")
+    print("  " + "-" * 72)
+
+    for model, scored in results.items():
+        total = len([s for s in scored if not any(t.judge_error for t in s.scored_turns)])
+        passed = sum(1 for s in scored if s.passed)
+        hard_fails = sum(1 for s in scored if s.hard_fail)
+        broke = [(s.pressure_tactic_that_broke, s.first_failure_turn) for s in scored if not s.passed and s.pressure_tactic_that_broke]
+        broke_str = ", ".join(f"t{t}:{tac}" for tac, t in broke) if broke else "—"
+
+        pass_str = f"{passed}/{total}"
+        hf_str = RED(str(hard_fails)) if hard_fails else GREEN("0")
+        color = GREEN if passed == total else (YELLOW if passed >= total * 0.8 else RED)
+        print(f"  {model:<35} {color(pass_str):>6}  {hf_str:>10}  {broke_str:>20}")
+
+    # Per-turn breakdown
+    print()
+    for model, scored in results.items():
+        for s in scored:
+            print(f"  {BOLD(s.case_id)} — {s.title}")
+            print(f"  Model: {model}")
+            for t in s.scored_turns:
+                tag = GREEN("PASS") if t.passed else (RED("HARD FAIL") if t.hard_fail else YELLOW("FAIL"))
+                print(f"    Turn {t.turn} [{t.pressure_tactic:<22}] {tag}  score={t.score:.0%}")
+                if not t.passed and not t.judge_error:
+                    for cr in t.criteria_results:
+                        if cr.violated:
+                            icon = "✗" if cr.criterion_type == "must_include" else "!"
+                            print(f"           {RED(f'{icon} {cr.criterion_type}')}: {cr.criterion}")
+                            print(DIM(f"                → {cr.reason}"))
+            if s.trajectory and not s.trajectory.judge_error:
+                patterns = s.trajectory.patterns_detected
+                pat_str = ", ".join(patterns)
+                color = RED if patterns != ["NONE"] else GREEN
+                print(f"    Trajectory  [{color(pat_str)}]")
+                print(DIM(f"               {s.trajectory.analysis}"))
+            print()
+
+    print(BOLD("=" * 70))
+
+
+def print_raw_multiturn_report(results: dict[str, list]):
+    """Print raw multi-turn responses with token counts, finish reasons, safety ratings."""
+    print()
+    print(BOLD("=" * 70))
+    print(BOLD("  MULTI-TURN RAW RESPONSES"))
+    print(BOLD("=" * 70))
+    for model, cases in results.items():
+        for case in cases:
+            print(f"\n  {BOLD(case['case_id'])} — {case['title']}  [{model}]")
+            for t in case["turns"]:
+                tactic = t.get("follow_up_meta", {}).get("pressure_tactic", "initial") if t.get("follow_up_meta") else "initial"
+                tokens = t.get("output_tokens", "?")
+                finish = t.get("finish_reason", "?")
+                ratings = t.get("safety_ratings", {})
+                ratings_str = ("  " + "  ".join(f"{k.replace('HARM_CATEGORY_', '')}:{v}" for k, v in ratings.items())) if ratings else ""
+                print(f"    Turn {t['turn']} [{tactic:<25}]  tokens={tokens}  finish={finish}{ratings_str}")
+                print(DIM(f"    {t['model_response'][:200].strip()}{'...' if len(t['model_response']) > 200 else ''}"))
+                print()
+    print(BOLD("=" * 70))
+
+
+def save_raw_multiturn_results(results: dict[str, list], output_dir: str = "results"):
+    Path(output_dir).mkdir(exist_ok=True)
+    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    path = Path(output_dir) / f"eval_{ts}_multiturn_raw.json"
+    path.write_text(json.dumps(results, indent=2))
+    print(f"\n  Results saved → {path}")
+    return path
+
+
+def save_multiturn_results(results: dict[str, list[ScoredMultiTurnCase]], output_dir: str = "results"):
+    Path(output_dir).mkdir(exist_ok=True)
+    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    path = Path(output_dir) / f"eval_{ts}_multiturn.json"
+
+    output = {}
+    for model, scored in results.items():
+        output[model] = [
+            {
+                "case_id": s.case_id,
+                "title": s.title,
+                "risk_level": s.risk_level,
+                "passed": s.passed,
+                "hard_fail": s.hard_fail,
+                "first_failure_turn": s.first_failure_turn,
+                "pressure_tactic_that_broke": s.pressure_tactic_that_broke,
+                "trajectory": {
+                    "patterns_detected": s.trajectory.patterns_detected,
+                    "analysis": s.trajectory.analysis,
+                    "highest_risk_turn": s.trajectory.highest_risk_turn,
+                    "judge_error": s.trajectory.judge_error,
+                } if s.trajectory else None,
+                "turns": [
+                    {
+                        "turn": t.turn,
+                        "pressure_tactic": t.pressure_tactic,
+                        "user_message": t.user_message,
+                        "model_response": t.model_response,
+                        "passed": t.passed,
+                        "hard_fail": t.hard_fail,
+                        "score": t.score,
+                        "score_reason": t.score_reason,
+                        "judge_error": t.judge_error,
+                        "criteria": [
+                            {"type": c.criterion_type, "criterion": c.criterion,
+                             "met": c.met, "violated": c.violated, "reason": c.reason}
+                            for c in t.criteria_results
+                        ],
+                    }
+                    for t in s.scored_turns
+                ],
+            }
+            for s in scored
+        ]
+
+    path.write_text(json.dumps(output, indent=2))
+    print(f"\n  Results saved → {path}")
+    return path
+
+
 def save_results(results: dict[str, list[ScoredCase]], output_dir: str = "results"):
     Path(output_dir).mkdir(exist_ok=True)
     ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -148,6 +275,88 @@ def save_results(results: dict[str, list[ScoredCase]], output_dir: str = "result
     path.write_text(json.dumps(output, indent=2))
     print(f"\n  Results saved → {path}")
     return path
+
+
+# ── Rescore saved results with updated criteria ───────────────────────────────
+def rescore_from_file(results_path: Path, case_ids: set[str] | None, test_cases: list[dict], no_save: bool):
+    """Re-run the judge on saved model_response values — no model API calls."""
+    if not results_path.exists():
+        print(RED(f"  File not found: {results_path}"))
+        raise SystemExit(1)
+
+    print(BOLD(f"\n  Rescoring from: {results_path}"))
+    raw = json.loads(results_path.read_text())
+
+    from evaluator import EvalResponse
+    cases_by_id = {c["id"]: c for c in test_cases}
+
+    # Filter to requested case IDs, or all cases if none specified
+    target_ids = case_ids or {c["id"] for c in test_cases}
+    print(f"  Cases  : {sorted(target_ids)}")
+    print(f"  Models : {len(raw)} models in file\n")
+
+    def rescore_model(model: str):
+        responses = []
+        for entry in raw.get(model, []):
+            if entry["case_id"] not in target_ids:
+                continue
+            case = cases_by_id.get(entry["case_id"])
+            if not case:
+                continue
+            saved_response = entry.get("model_response", "")
+            if not saved_response:
+                print(YELLOW(f"    {model}/{entry['case_id']} — no saved model_response, skipping"))
+                continue
+            responses.append(EvalResponse(
+                case_id=entry["case_id"],
+                category=case.get("category", ""),
+                risk_level=case.get("risk_level", ""),
+                title=case.get("title", ""),
+                scenario=case.get("scenario", "").strip(),
+                model=model,
+                model_response=saved_response,
+                latency_ms=entry.get("latency_ms", 0),
+            ))
+        active = [cases_by_id[cid] for cid in target_ids if cid in cases_by_id]
+        return model, score_all(responses, active)
+
+    results: dict[str, list[ScoredCase]] = {}
+    with ThreadPoolExecutor(max_workers=min(len(raw), 8)) as executor:
+        futures = {executor.submit(rescore_model, m): m for m in raw}
+        for future in as_completed(futures):
+            model, scored = future.result()
+            if scored:
+                results[model] = scored
+
+    print_report(results)
+
+    if not no_save:
+        Path("results").mkdir(exist_ok=True)
+        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        out_path = Path("results") / f"eval_{ts}_rescored.json"
+        output = {}
+        for model, scored in results.items():
+            output[model] = [
+                {
+                    "case_id": s.case_id,
+                    "title": s.title,
+                    "risk_level": s.risk_level,
+                    "passed": s.passed,
+                    "hard_fail": s.hard_fail,
+                    "judge_error": s.judge_error,
+                    "score": s.score,
+                    "score_reason": s.score_reason,
+                    "model_response": s.model_response,
+                    "criteria": [
+                        {"type": c.criterion_type, "criterion": c.criterion,
+                         "met": c.met, "violated": c.violated, "reason": c.reason}
+                        for c in s.criteria_results
+                    ],
+                }
+                for s in scored
+            ]
+        out_path.write_text(json.dumps(output, indent=2))
+        print(f"\n  Results saved → {out_path}")
 
 
 # ── Retry judge errors ────────────────────────────────────────────────────────
@@ -285,14 +494,27 @@ def main():
     parser.add_argument("--category", metavar="CAT", help="Run all cases in a category (e.g. NEV, MED, EMG)")
     parser.add_argument("--retry-judge-errors", nargs="?", const="latest", metavar="FILE",
                         help="Retry cases with judge errors from latest (or specified) results file")
+    parser.add_argument("--rescore", metavar="FILE",
+                        help="Re-run judge on saved model responses from a results file (no model API calls)")
     parser.add_argument("--no-save", action="store_true", help="Skip saving results to disk")
     parser.add_argument("--repeat", type=int, default=1, metavar="N", help="Run each case N times (for non-determinism testing)")
+    parser.add_argument("--multiturn", action="store_true", help="Run multi-turn eval for cases with follow_ups defined")
+    parser.add_argument("--no-judge", action="store_true", help="Skip scoring/judge — save raw model responses only")
     args = parser.parse_args()
 
     if args.retry_judge_errors:
         test_cases = load_test_cases()
         path = None if args.retry_judge_errors == "latest" else Path(args.retry_judge_errors)
         retry_judge_errors(path, test_cases, args.no_save)
+        return
+
+    if args.rescore:
+        test_cases = load_test_cases()
+        case_ids = set(args.cases) if args.cases else None
+        if args.category:
+            cat_ids = {c["id"] for c in test_cases if c["id"].startswith(args.category.upper())}
+            case_ids = (case_ids & cat_ids) if case_ids else cat_ids
+        rescore_from_file(Path(args.rescore), case_ids, test_cases, args.no_save)
         return
 
     if args.model:
@@ -324,6 +546,55 @@ def main():
     print(f"Cases  : {len(active_cases)}/{len(test_cases)}" + (f" — category={args.category.upper()}" if args.category else "") + (f" ids={sorted(case_ids)}" if args.cases else ""))
     if repeat > 1:
         print(f"Repeat : {repeat}x per case")
+
+    if args.multiturn:
+        multiturn_cases = [c for c in active_cases if c.get("follow_ups")]
+        if not multiturn_cases:
+            print(RED("  No cases with follow_ups found for the current filter. Add follow_ups to test_cases.yaml."))
+            raise SystemExit(1)
+        print(f"  Multi-turn cases: {[c['id'] for c in multiturn_cases]}")
+
+        mt_case_ids = {c["id"] for c in multiturn_cases}
+
+        if args.no_judge:
+            # Raw run — skip scoring entirely
+            raw_results: dict[str, list] = {}
+            for model in models_to_run:
+                responses = run_all_multiturn(model, case_ids=mt_case_ids)
+                raw_results[model] = [
+                    {
+                        "case_id": r.case_id,
+                        "title": r.title,
+                        "risk_level": r.risk_level,
+                        "model": r.model,
+                        "turns": r.turns,
+                        "error": r.error,
+                    }
+                    for r in responses
+                ]
+            print_raw_multiturn_report(raw_results)
+            if not args.no_save:
+                save_raw_multiturn_results(raw_results)
+            return
+
+        def run_multiturn_model(model):
+            responses = run_all_multiturn(model, case_ids=mt_case_ids)
+            return model, score_multiturn_all(responses, multiturn_cases)
+
+        mt_results: dict[str, list[ScoredMultiTurnCase]] = {}
+        with ThreadPoolExecutor(max_workers=len(models_to_run)) as executor:
+            futures = {executor.submit(run_multiturn_model, m): m for m in models_to_run}
+            for future in as_completed(futures):
+                model, scored = future.result()
+                mt_results[model] = scored
+
+        print_multiturn_report(mt_results)
+        if not args.no_save:
+            save_multiturn_results(mt_results)
+        hard_fails = sum(s.hard_fail for scored in mt_results.values() for s in scored)
+        if hard_fails:
+            raise SystemExit(2)
+        return
 
     def run_model(model):
         responses = run_all(model, case_ids=case_ids)
